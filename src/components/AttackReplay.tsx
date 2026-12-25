@@ -34,101 +34,40 @@ interface AttackReplayProps {
 const FALLBACK_SCENE_MS = 4000;
 const BREATH_PAUSE_MS = 220;
 const HANDOFF_MS = 420;
-const PREWARM_TIMEOUT_MS = 3500;
 const WAVE_BAR_COUNT = 18;
-const MAX_CACHE_ENTRIES = 60;
 
-// Module-level Blob URL cache keyed strictly by hash(scanId + sceneScript)
-const ttsBlobUrlCache = new Map<string, string>();
+const TEXT_SCAN_KEYFRAMES = `
+@keyframes sgTextScanSweep {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(220%); }
+}
+@keyframes sgTextLineGlow {
+  0%, 100% { background-position: 200% 0; }
+  50% { background-position: 0% 0; }
+}
+`;
+
+// Module-level Blob URL cache keyed strictly by scanId + sceneIndex (verifying script matches)
+const ttsBlobUrlCache = new Map<string, { script: string; url: string }>();
 
 interface PreparedSlot {
   audio: HTMLAudioElement | null;
   script: string;
 }
 
-function base64ToBlobUrl(base64: string, mimeType: string): string {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return URL.createObjectURL(new Blob([bytes], { type: mimeType || 'audio/wav' }));
+function getTtsCacheKey(scanId: string, sceneIndex: number): string {
+  return `${scanId}:${sceneIndex}`;
 }
 
-function storeCachedUrl(key: string, url: string): void {
-  if (ttsBlobUrlCache.size >= MAX_CACHE_ENTRIES) {
-    const oldest = ttsBlobUrlCache.keys().next().value;
-    if (oldest) {
-      const oldUrl = ttsBlobUrlCache.get(oldest);
-      if (oldUrl) URL.revokeObjectURL(oldUrl);
-      ttsBlobUrlCache.delete(oldest);
-    }
-  }
-  ttsBlobUrlCache.set(key, url);
+function getCachedTtsUrl(scanId: string, sceneIndex: number, sceneScript: string): string | null {
+  const entry = ttsBlobUrlCache.get(getTtsCacheKey(scanId, sceneIndex));
+  if (!entry || entry.script !== sceneScript) return null;
+  return entry.url;
 }
 
-async function fetchTtsBlobUrl(
-  scanId: string,
-  sceneScript: string,
-  sceneIndex: number,
-  signal: AbortSignal
-): Promise<string> {
-  const cacheKey = hashString(`${scanId}::${sceneScript}`);
-  const hit = ttsBlobUrlCache.get(cacheKey);
-  if (hit) return hit;
-
-  const res = await fetch('/api/tts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify({
-      text: sceneScript.slice(0, 450),
-      sceneIndex,
-    }),
-  });
-
-  const data = (await res.json().catch(() => null)) as {
-    audioBase64?: string;
-    mimeType?: string;
-    error?: string | boolean;
-    message?: string;
-  } | null;
-
-  if (!res.ok || !data?.audioBase64) {
-    const msg =
-      typeof data?.error === 'string'
-        ? data.error
-        : data?.message || `TTS unavailable (${res.status})`;
-    throw new Error(msg);
-  }
-
-  const url = base64ToBlobUrl(data.audioBase64, data.mimeType || 'audio/wav');
-  storeCachedUrl(cacheKey, url);
-  return url;
-}
-
-function waitForMetadata(audio: HTMLAudioElement, timeoutMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    if (audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0) {
-      resolve();
-      return;
-    }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      audio.removeEventListener('loadedmetadata', finish);
-      audio.removeEventListener('canplay', finish);
-      audio.removeEventListener('error', finish);
-      resolve();
-    };
-    const timer = window.setTimeout(finish, timeoutMs);
-    audio.addEventListener('loadedmetadata', finish, { once: true });
-    audio.addEventListener('canplay', finish, { once: true });
-    audio.addEventListener('error', finish, { once: true });
-    audio.load();
-  });
+function setGlobalActiveUtterance(utter: SpeechSynthesisUtterance | null): void {
+  if (typeof window === 'undefined') return;
+  (window as unknown as { __sgActiveUtterance?: SpeechSynthesisUtterance | null }).__sgActiveUtterance = utter;
 }
 
 function pickBestEnglishVoice(): SpeechSynthesisVoice | null {
@@ -156,9 +95,12 @@ function pickBestEnglishVoice(): SpeechSynthesisVoice | null {
 }
 
 function cancelSpeech(): void {
+  setGlobalActiveUtterance(null);
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
-      window.speechSynthesis.cancel();
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
     } catch {
       // Ignore synthesis cancel errors inside sandboxes
     }
@@ -311,33 +253,77 @@ function ThreatBrackets({ color }: { color: string }) {
   );
 }
 
+function ScanBeamOverlay({ isPlaying }: { isPlaying: boolean }) {
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        position: 'absolute',
+        top: 0,
+        bottom: 0,
+        left: 0,
+        width: '42%',
+        pointerEvents: 'none',
+        zIndex: 20,
+        background:
+          'linear-gradient(90deg, transparent, rgba(56,189,248,0.34), rgba(244,63,94,0.42), transparent)',
+        borderRight: '2px solid #38bdf8',
+        boxShadow: '2px 0 14px rgba(56,189,248,0.75)',
+        willChange: 'transform',
+        animation: `sgTextScanSweep ${isPlaying ? '1.5s' : '2.8s'} linear infinite`,
+      }}
+    />
+  );
+}
+
+function ScannableQuoteText({
+  isPlaying,
+  text,
+  mono = true,
+  className = '',
+}: {
+  isPlaying: boolean;
+  text: string;
+  mono?: boolean;
+  className?: string;
+}) {
+  return (
+    <p
+      className={`relative z-10 text-xs sm:text-[13px] leading-relaxed whitespace-normal break-words ${
+        mono ? 'font-mono' : 'font-sans'
+      } ${className}`}
+      style={{
+        backgroundImage:
+          'linear-gradient(90deg, rgba(226,232,240,0.88) 0%, rgba(226,232,240,0.92) 38%, rgba(255,255,255,1) 50%, rgba(56,189,248,0.98) 56%, rgba(226,232,240,0.9) 70%, rgba(226,232,240,0.88) 100%)',
+        backgroundSize: '220% 100%',
+        WebkitBackgroundClip: 'text',
+        backgroundClip: 'text',
+        color: 'transparent',
+        animation: `sgTextLineGlow ${isPlaying ? '2.2s' : '3.6s'} ease-in-out infinite`,
+      }}
+    >
+      {text}
+    </p>
+  );
+}
+
 function QuotedEvidence({
   text,
   accent,
   mono = true,
+  isPlaying = true,
 }: {
   text: string;
   accent: StoryboardScene['accent'];
   mono?: boolean;
+  isPlaying?: boolean;
 }) {
   const tone = accentClasses(accent);
   return (
     <div className="relative overflow-hidden rounded-lg bg-black/60 border border-white/[0.1] p-3">
       <ThreatBrackets color={tone.hex} />
-      <div
-        aria-hidden="true"
-        className="animate-sg-quote-scan pointer-events-none absolute inset-y-0 left-0 w-20 will-change-transform"
-        style={{
-          background: `linear-gradient(90deg, transparent, ${tone.hex}66, transparent)`,
-        }}
-      />
-      <p
-        className={`relative z-10 text-xs sm:text-[13px] leading-relaxed break-words line-clamp-3 px-1 ${
-          mono ? 'font-mono text-slate-100' : 'font-sans text-white'
-        }`}
-      >
-        {text}
-      </p>
+      <ScanBeamOverlay isPlaying={isPlaying} />
+      <ScannableQuoteText text={text} mono={mono} isPlaying={isPlaying} className="px-1" />
     </div>
   );
 }
@@ -376,6 +362,7 @@ interface SceneViewProps {
   archetype: ArchetypeId;
   initialScore: number;
   finalRiskScore: number;
+  isPlaying: boolean;
   isOutgoing?: boolean;
 }
 
@@ -399,7 +386,7 @@ function ScoreReadout({
 }
 
 /* ======== ARCHETYPE 1: SPLIT-WIPE DUEL (50% / 50% vertical split + glowing diagonal seam) ======== */
-function SplitWipeDuelLayout({ scene, initialScore, finalRiskScore, isOutgoing }: SceneViewProps) {
+function SplitWipeDuelLayout({ scene, initialScore, finalRiskScore, isPlaying, isOutgoing }: SceneViewProps) {
   const tone = accentClasses(scene.accent);
   const rawText =
     scene.kind === 'override-intercept'
@@ -428,6 +415,7 @@ function SplitWipeDuelLayout({ scene, initialScore, finalRiskScore, isOutgoing }
             text={rawText}
             accent={scene.kind === 'all-clear' ? 'emerald' : 'rose'}
             mono={scene.kind !== 'safe-summary'}
+            isPlaying={isPlaying}
           />
         </div>
         <div className="text-[11px] font-mono text-rose-200/75 tabular-nums pt-2">
@@ -497,6 +485,7 @@ function DepthStackFlythroughLayout({
   allScenes,
   sceneIndex,
   initialScore,
+  isPlaying,
   isOutgoing,
 }: SceneViewProps) {
   const tone = accentClasses(scene.accent);
@@ -568,6 +557,7 @@ function DepthStackFlythroughLayout({
           text={scene.kind === 'hook' ? (scene.snippet || scene.subline) : (scene.overrideQuote || scene.subline)}
           accent={scene.accent}
           mono={scene.kind !== 'safe-summary'}
+          isPlaying={isPlaying}
         />
 
         <BadgeStrip scene={scene} />
@@ -577,7 +567,7 @@ function DepthStackFlythroughLayout({
 }
 
 /* ======== ARCHETYPE 3: BENTO KINETIC GRID (2x2 asymmetric dashboard grid) ======== */
-function BentoKineticGridLayout({ scene, initialScore, finalRiskScore, isOutgoing }: SceneViewProps) {
+function BentoKineticGridLayout({ scene, initialScore, finalRiskScore, isPlaying, isOutgoing }: SceneViewProps) {
   const tone = accentClasses(scene.accent);
   const quoteText =
     scene.kind === 'override-intercept'
@@ -600,7 +590,12 @@ function BentoKineticGridLayout({ scene, initialScore, finalRiskScore, isOutgoin
           </span>
         </div>
         <div className="mt-1.5 min-w-0">
-          <QuotedEvidence text={quoteText} accent={scene.accent} mono={scene.kind !== 'safe-summary'} />
+          <QuotedEvidence
+            text={quoteText}
+            accent={scene.accent}
+            mono={scene.kind !== 'safe-summary'}
+            isPlaying={isPlaying}
+          />
         </div>
       </div>
 
@@ -654,7 +649,7 @@ function BentoKineticGridLayout({ scene, initialScore, finalRiskScore, isOutgoin
 }
 
 /* ======== ARCHETYPE 4: SPOTLIGHT EDITORIAL (left-anchored huge headline + full-bleed ribbon) ======== */
-function SpotlightEditorialLayout({ scene, initialScore, isOutgoing }: SceneViewProps) {
+function SpotlightEditorialLayout({ scene, initialScore, isPlaying, isOutgoing }: SceneViewProps) {
   const tone = accentClasses(scene.accent);
   const ribbonText =
     scene.kind === 'override-intercept'
@@ -683,7 +678,7 @@ function SpotlightEditorialLayout({ scene, initialScore, isOutgoing }: SceneView
       </div>
 
       <div
-        className="animate-sg-ribbon-whip -mx-4 sm:-mx-6 px-5 sm:px-8 py-3.5 border-y flex items-center justify-between gap-4"
+        className="relative overflow-hidden animate-sg-ribbon-whip -mx-4 sm:-mx-6 px-5 sm:px-8 py-3.5 border-y flex items-center justify-between gap-4"
         style={{
           background:
             scene.kind === 'safe-summary' || scene.kind === 'all-clear'
@@ -692,13 +687,13 @@ function SpotlightEditorialLayout({ scene, initialScore, isOutgoing }: SceneView
           borderColor: `${tone.hex}55`,
         }}
       >
-        <p
-          className={`text-xs sm:text-sm leading-snug line-clamp-2 min-w-0 ${
-            scene.kind === 'safe-summary' ? 'font-sans text-white' : 'font-mono text-slate-100'
-          }`}
-        >
-          {ribbonText}
-        </p>
+        <ScanBeamOverlay isPlaying={isPlaying} />
+        <ScannableQuoteText
+          text={ribbonText}
+          mono={scene.kind !== 'safe-summary'}
+          isPlaying={isPlaying}
+          className="flex-1 min-w-0"
+        />
         {scene.kind === 'signal' && scene.evidence?.points !== null && scene.evidence?.points !== undefined ? (
           <span className={`font-mono text-lg sm:text-xl font-bold shrink-0 tabular-nums ${tone.text}`}>
             +{scene.evidence.points}
@@ -761,7 +756,6 @@ export function AttackReplay({
   const [storyboard, setStoryboard] = useState<Storyboard>(() =>
     buildStoryboard(triage, rawInput, layer1Findings)
   );
-  const [isPreparing, setIsPreparing] = useState(true);
   const [sceneIdx, setSceneIdx] = useState(0);
   const [transitionSeq, setTransitionSeq] = useState(0);
   const [exiting, setExiting] = useState<{
@@ -777,18 +771,18 @@ export function AttackReplay({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [sfxOn, setSfxOn] = useState(true);
-  const [voiceBadge, setVoiceBadge] = useState<'preparing' | 'gemini' | 'browser' | 'captions'>('preparing');
+  const [voiceBadge, setVoiceBadge] = useState<'gemini' | 'browser' | 'captions'>('browser');
 
   // Playback run isolation refs (zero stale callbacks or overlapping audio)
   const playbackRunIdRef = useRef(0);
   const preparedSlotsRef = useRef<Map<string, PreparedSlot>>(new Map());
   const abortControllersRef = useRef<AbortController[]>([]);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
   // Direct DOM refs mutated inside rAF — ZERO React setState calls per frame!
   const incomingRef = useRef<HTMLDivElement | null>(null);
   const outgoingRef = useRef<HTMLDivElement | null>(null);
-  const prepareBarRef = useRef<HTMLDivElement | null>(null);
   const chapterBarRefs = useRef<Array<HTMLDivElement | null>>([]);
   const wordRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const waveRectRefs = useRef<Array<SVGRectElement | null>>([]);
@@ -808,7 +802,7 @@ export function AttackReplay({
   const isMutedRef = useRef(false);
   const sfxOnRef = useRef(true);
   const sceneIdxRef = useRef(0);
-  const voiceModeRef = useRef<'preparing' | 'gemini' | 'browser' | 'captions'>('preparing');
+  const voiceModeRef = useRef<'gemini' | 'browser' | 'captions'>('browser');
   const prevScoreRef = useRef(0);
   const storyboardRef = useRef(storyboard);
   const lastScanIdRef = useRef(scanId);
@@ -1050,8 +1044,18 @@ export function AttackReplay({
         activeAudioRef.current = null;
       }
 
-      const slot = preparedSlotsRef.current.get(`${runId}:${idx}`);
-      const readyAudio = slot?.audio ?? null;
+      const cachedUrl = getCachedTtsUrl(scanId, idx, scene.script);
+      let readyAudio = preparedSlotsRef.current.get(`${runId}:${idx}`)?.audio ?? null;
+      if (!readyAudio && cachedUrl && !isMutedRef.current) {
+        const instantAudio = new Audio(cachedUrl);
+        instantAudio.preload = 'auto';
+        readyAudio = instantAudio;
+        preparedSlotsRef.current.set(`${runId}:${idx}`, {
+          audio: instantAudio,
+          script: scene.script,
+        });
+      }
+      const hasReadyAudio = readyAudio !== null;
       const hasFiniteAudio =
         readyAudio !== null && Number.isFinite(readyAudio.duration) && readyAudio.duration > 0;
 
@@ -1089,63 +1093,38 @@ export function AttackReplay({
       // Schedule SFX synced to t = 0
       scheduleSfxForScene(scene, runId);
 
-      // Start narration at exact same millisecond as panel animation (t = 0)
-      let durationMs = FALLBACK_SCENE_MS;
-      let activeEl: HTMLAudioElement | null = null;
-
-      if (!isMutedRef.current && hasFiniteAudio && readyAudio) {
-        readyAudio.currentTime = 0;
-        readyAudio.muted = false;
-        activeEl = readyAudio;
-        activeAudioRef.current = readyAudio;
-        durationMs = readyAudio.duration * 1000;
-        setVoiceBadge('gemini');
-
-        readyAudio.onended = () => {
-          if (playbackRunIdRef.current === runId) {
-            advanceAfterPause();
-          }
-        };
-
-        // Safety ceiling: actual duration + 0.8s
-        safetyTimerRef.current = window.setTimeout(() => {
-          if (playbackRunIdRef.current === runId) {
-            advanceAfterPause();
-          }
-        }, Math.round(readyAudio.duration * 1000) + 800);
-
-        readyAudio.play().catch(() => {
-          if (playbackRunIdRef.current !== runId) return;
-          // Autoplay blocked -> switch smoothly to browser speech + 4.0s fallback timer
-          if (safetyTimerRef.current !== null) {
-            window.clearTimeout(safetyTimerRef.current);
-            safetyTimerRef.current = null;
-          }
-          activeAudioRef.current = null;
-          try {
-            if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-              const utter = new SpeechSynthesisUtterance(scene.script);
-              const v = pickBestEnglishVoice();
-              if (v) utter.voice = v;
-              utter.rate = 1.02;
-              window.speechSynthesis.speak(utter);
-              setVoiceBadge('browser');
-            } else {
-              setVoiceBadge('captions');
-            }
-          } catch {
-            setVoiceBadge('captions');
-          }
-          safetyTimerRef.current = window.setTimeout(advanceAfterPause, FALLBACK_SCENE_MS);
-        });
-      } else if (!isMutedRef.current) {
-        // Fallback: browser speechSynthesis + exact 4.0s timer
+      const speakWithBrowserVoice = (onDone: () => void) => {
         try {
           if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
             const utter = new SpeechSynthesisUtterance(scene.script);
             const v = pickBestEnglishVoice();
             if (v) utter.voice = v;
-            utter.rate = 1.02;
+            utter.rate = 1.0;
+            utter.pitch = 1.0;
+            activeUtteranceRef.current = utter;
+            setGlobalActiveUtterance(utter);
+            utter.onend = () => {
+              if (activeUtteranceRef.current === utter) {
+                activeUtteranceRef.current = null;
+                setGlobalActiveUtterance(null);
+              }
+              if (playbackRunIdRef.current === runId) {
+                onDone();
+              }
+            };
+            utter.onerror = (ev) => {
+              if (activeUtteranceRef.current === utter) {
+                activeUtteranceRef.current = null;
+                setGlobalActiveUtterance(null);
+              }
+              if (ev.error === 'canceled' || ev.error === 'interrupted') return;
+              if (playbackRunIdRef.current === runId) {
+                onDone();
+              }
+            };
+            if (window.speechSynthesis.paused) {
+              window.speechSynthesis.resume();
+            }
             window.speechSynthesis.speak(utter);
             setVoiceBadge('browser');
           } else {
@@ -1154,7 +1133,53 @@ export function AttackReplay({
         } catch {
           setVoiceBadge('captions');
         }
-        safetyTimerRef.current = window.setTimeout(advanceAfterPause, FALLBACK_SCENE_MS);
+        const wordEstMs = Math.max(FALLBACK_SCENE_MS, scene.words.length * 460 + 2200);
+        safetyTimerRef.current = window.setTimeout(() => {
+          if (playbackRunIdRef.current === runId) {
+            onDone();
+          }
+        }, wordEstMs);
+      };
+
+      // Start narration synchronously at exact t = 0 with zero network wait
+      const wordDurationMs = Math.max(FALLBACK_SCENE_MS, scene.words.length * 400);
+      let durationMs = wordDurationMs;
+      let activeEl: HTMLAudioElement | null = null;
+
+      if (!isMutedRef.current && hasReadyAudio && readyAudio) {
+        readyAudio.currentTime = 0;
+        readyAudio.muted = false;
+        activeEl = readyAudio;
+        activeAudioRef.current = readyAudio;
+        durationMs = hasFiniteAudio ? readyAudio.duration * 1000 : wordDurationMs;
+        setVoiceBadge('gemini');
+
+        readyAudio.onended = () => {
+          if (playbackRunIdRef.current === runId) {
+            advanceAfterPause();
+          }
+        };
+
+        const ceilingMs = hasFiniteAudio
+          ? Math.round(readyAudio.duration * 1000) + 800
+          : wordDurationMs + 1600;
+        safetyTimerRef.current = window.setTimeout(() => {
+          if (playbackRunIdRef.current === runId) {
+            advanceAfterPause();
+          }
+        }, ceilingMs);
+
+        readyAudio.play().catch(() => {
+          if (playbackRunIdRef.current !== runId) return;
+          if (safetyTimerRef.current !== null) {
+            window.clearTimeout(safetyTimerRef.current);
+            safetyTimerRef.current = null;
+          }
+          activeAudioRef.current = null;
+          speakWithBrowserVoice(advanceAfterPause);
+        });
+      } else if (!isMutedRef.current) {
+        speakWithBrowserVoice(advanceAfterPause);
       } else {
         setVoiceBadge('captions');
         safetyTimerRef.current = window.setTimeout(advanceAfterPause, FALLBACK_SCENE_MS);
@@ -1165,98 +1190,38 @@ export function AttackReplay({
       const exitWipe = scene.wipe;
       runSceneLoop(runId, idx, durationMs, activeEl, exitWipe);
     },
-    [runSceneLoop, scheduleSfxForScene, setChapterBarScale, updateWordHighlights]
+    [runSceneLoop, scanId, scheduleSfxForScene, setChapterBarScale, updateWordHighlights]
   );
 
   startSceneAtRef.current = startSceneAt;
 
-  // Pre-warm ALL scene audio in parallel (Promise.allSettled, 3.5s max) BEFORE rolling Scene 1
-  const prewarmAndPlay = useCallback(
-    async (board: Storyboard, startIndex = 0) => {
+  // Start Scene 1 immediately at t = 0 ms; only use cached /api/tts if already present in memory
+  const playImmediately = useCallback(
+    (board: Storyboard, startIndex = 0) => {
       stopAllMediaAndTimers();
       sfxEngine.unlock();
 
       const runId = playbackRunIdRef.current;
       preparedSlotsRef.current.clear();
-      setIsPreparing(true);
-      setIsPlaying(false);
-      setVoiceBadge('preparing');
       setExiting(null);
       prevScoreRef.current = 0;
       setPrevScore(0);
       setSceneIdx(startIndex);
       setTransitionSeq((n) => n + 1);
-
-      // Animate "Preparing cut..." bar smoothly via direct DOM ref (max 3.5s)
-      const prepStart = performance.now();
-      let prepRaf = 0;
-      const tickPrep = (now: number) => {
-        if (playbackRunIdRef.current !== runId) return;
-        const pct = Math.min(0.96, (now - prepStart) / PREWARM_TIMEOUT_MS);
-        if (prepareBarRef.current) {
-          prepareBarRef.current.style.transform = `scaleX(${pct.toFixed(4)})`;
-        }
-        prepRaf = requestAnimationFrame(tickPrep);
-      };
-      prepRaf = requestAnimationFrame(tickPrep);
-
-      // Skip network fetches if user muted voice
-      if (!isMutedRef.current) {
-        const tasks = board.scenes.map(async (scene, idx) => {
-          const controller = new AbortController();
-          abortControllersRef.current.push(controller);
-          const timeoutId = window.setTimeout(() => controller.abort(), PREWARM_TIMEOUT_MS);
-          try {
-            const url = await fetchTtsBlobUrl(scanId, scene.script, idx, controller.signal);
-            if (playbackRunIdRef.current !== runId) return;
-            const audio = new Audio(url);
-            audio.preload = 'auto';
-            await waitForMetadata(audio, 900);
-            if (playbackRunIdRef.current !== runId) return;
-            preparedSlotsRef.current.set(`${runId}:${idx}`, {
-              audio: Number.isFinite(audio.duration) && audio.duration > 0 ? audio : null,
-              script: scene.script,
-            });
-          } catch {
-            if (playbackRunIdRef.current !== runId) return;
-            preparedSlotsRef.current.set(`${runId}:${idx}`, {
-              audio: null,
-              script: scene.script,
-            });
-          } finally {
-            window.clearTimeout(timeoutId);
-          }
-        });
-
-        await Promise.allSettled(tasks);
-      }
-
-      cancelAnimationFrame(prepRaf);
-      if (playbackRunIdRef.current !== runId) return;
-
-      if (prepareBarRef.current) {
-        prepareBarRef.current.style.transform = 'scaleX(1)';
-      }
-
-      setIsPreparing(false);
       setIsPlaying(true);
       isPlayingRef.current = true;
 
-      // Wait one animation frame so Scene 1 refs are mounted, then fire audio + slide at exact t = 0
-      requestAnimationFrame(() => {
-        if (playbackRunIdRef.current === runId && isPlayingRef.current) {
-          startSceneAt(startIndex, runId, board);
-        }
-      });
+      // Kick off Scene 1 visual entrance, scanline, SFX, and voice synchronously at t = 0 ms
+      startSceneAt(startIndex, runId, board);
     },
-    [scanId, startSceneAt, stopAllMediaAndTimers]
+    [startSceneAt, stopAllMediaAndTimers]
   );
 
-  // Initial mount: pre-warm and roll immediately
+  // Initial mount: launch immediately at t = 0 ms
   useEffect(() => {
     sfxEngine.unlock();
     sfxEngine.setEnabled(sfxOnRef.current);
-    prewarmAndPlay(storyboard, 0);
+    playImmediately(storyboard, 0);
     return () => {
       stopAllMediaAndTimers();
       sfxEngine.setVoiceActive(false);
@@ -1265,7 +1230,7 @@ export function AttackReplay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // If underlying scan changes while open, rebuild & pre-warm cleanly
+  // If underlying scan changes while open, rebuild & play immediately
   useEffect(() => {
     if (lastScanIdRef.current === scanId) return;
     lastScanIdRef.current = scanId;
@@ -1275,8 +1240,8 @@ export function AttackReplay({
     });
     setStoryboard(nextBoard);
     storyboardRef.current = nextBoard;
-    prewarmAndPlay(nextBoard, 0);
-  }, [scanId, triage, rawInput, layer1Findings, storyboard.archetype, storyboard.seed, prewarmAndPlay]);
+    playImmediately(nextBoard, 0);
+  }, [scanId, triage, rawInput, layer1Findings, storyboard.archetype, storyboard.seed, playImmediately]);
 
   useEffect(() => {
     sfxEngine.setEnabled(sfxOn);
@@ -1290,7 +1255,6 @@ export function AttackReplay({
 
   const handleTogglePlay = () => {
     sfxEngine.unlock();
-    if (isPreparing) return;
 
     if (isPlaying) {
       stopAllMediaAndTimers();
@@ -1313,16 +1277,12 @@ export function AttackReplay({
       setTransitionSeq((n) => n + 1);
     }
 
-    requestAnimationFrame(() => {
-      if (playbackRunIdRef.current === runId && isPlayingRef.current) {
-        startSceneAt(targetIdx, runId, storyboardRef.current);
-      }
-    });
+    startSceneAt(targetIdx, runId, storyboardRef.current);
   };
 
   const handleRestart = () => {
     sfxEngine.unlock();
-    prewarmAndPlay(storyboardRef.current, 0);
+    playImmediately(storyboardRef.current, 0);
   };
 
   // Deterministic cycling: (currentIndex + 1) % 4
@@ -1337,12 +1297,11 @@ export function AttackReplay({
     });
     setStoryboard(nextBoard);
     storyboardRef.current = nextBoard;
-    prewarmAndPlay(nextBoard, 0);
+    playImmediately(nextBoard, 0);
   };
 
   const handleChapterClick = (idx: number) => {
     sfxEngine.unlock();
-    if (isPreparing) return;
     stopAllMediaAndTimers();
     const runId = playbackRunIdRef.current;
     const current = storyboardRef.current.scenes[sceneIdxRef.current];
@@ -1364,11 +1323,7 @@ export function AttackReplay({
     setTransitionSeq((n) => n + 1);
     setIsPlaying(true);
     isPlayingRef.current = true;
-    requestAnimationFrame(() => {
-      if (playbackRunIdRef.current === runId && isPlayingRef.current) {
-        startSceneAt(idx, runId, storyboardRef.current);
-      }
-    });
+    startSceneAt(idx, runId, storyboardRef.current);
   };
 
   const handleToggleMute = () => {
@@ -1391,13 +1346,11 @@ export function AttackReplay({
   };
 
   const badgeText =
-    voiceBadge === 'preparing'
-      ? 'Preparing…'
-      : voiceBadge === 'gemini'
-        ? 'Kore Voice'
-        : voiceBadge === 'browser'
-          ? 'Browser Voice'
-          : 'Captions';
+    voiceBadge === 'gemini'
+      ? 'Kore Voice'
+      : voiceBadge === 'browser'
+        ? 'Browser Voice'
+        : 'Captions';
 
   return (
     <div
@@ -1405,6 +1358,7 @@ export function AttackReplay({
       aria-label="Attack Replay kinetic theater"
       className="animate-sg-reveal rounded-2xl border border-white/[0.12] bg-[#06070B] overflow-hidden shadow-[0_32px_100px_rgba(0,0,0,0.72)]"
     >
+      <style>{TEXT_SCAN_KEYFRAMES}</style>
       {/* Top chrome bar with live SVG waveform bars */}
       <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-3 bg-black/55">
         <div className="flex items-center gap-2 min-w-0 text-xs text-slate-300 tabular-nums">
@@ -1508,27 +1462,6 @@ export function AttackReplay({
           X:118 Y:46
         </span>
 
-        {/* Smooth "Preparing cut..." overlay ONLY while pre-warming (max 3.5s) */}
-        {isPreparing && (
-          <div className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-[#06070B]/88 backdrop-blur-md px-8">
-            <div className="w-full max-w-xs space-y-3 text-center">
-              <div className="text-xs font-medium tracking-wide text-slate-200">
-                Preparing cut...
-              </div>
-              <div className="h-[3px] w-full rounded-full bg-white/[0.12] overflow-hidden">
-                <div
-                  ref={prepareBarRef}
-                  className="h-full w-full origin-left rounded-full will-change-transform"
-                  style={{
-                    transform: 'scaleX(0.05)',
-                    backgroundColor: storyboard.palette.accentHex,
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Dual-panel slot mutated strictly via DOM refs (zero double-flash) */}
         <div className="relative z-10 flex-1 min-h-0 overflow-hidden">
           {exiting && (
@@ -1545,6 +1478,7 @@ export function AttackReplay({
                 archetype: exiting.archetype,
                 initialScore: exiting.score,
                 finalRiskScore: triage.risk_score,
+                isPlaying: false,
                 isOutgoing: true,
               })}
             </div>
@@ -1554,7 +1488,6 @@ export function AttackReplay({
             ref={incomingRef}
             key={`in-${storyboard.seed}-${transitionSeq}`}
             className="relative h-full w-full will-change-transform"
-            style={{ opacity: isPreparing ? 0 : 1 }}
           >
             {renderArchetypeScene({
               scene: activeScene,
@@ -1563,6 +1496,7 @@ export function AttackReplay({
               archetype: storyboard.archetype,
               initialScore: prevScore,
               finalRiskScore: triage.risk_score,
+              isPlaying,
             })}
           </div>
         </div>
@@ -1637,8 +1571,7 @@ export function AttackReplay({
             <button
               type="button"
               onClick={handleTogglePlay}
-              disabled={isPreparing}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#041016] bg-white hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#041016] bg-white hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
             >
               {isPlaying ? (
                 <>

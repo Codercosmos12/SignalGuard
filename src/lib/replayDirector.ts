@@ -152,18 +152,18 @@ function estimateMs(script: string, kind: SceneKind): number {
 function extractSenderOrSubject(rawInput: string): string {
   const subjectMatch = rawInput.match(/^\s*Subject:\s*(.+)$/im);
   if (subjectMatch?.[1]?.trim()) {
-    return subjectMatch[1].trim().slice(0, 56);
+    return shortPhrase(subjectMatch[1].trim(), 120);
   }
   const fromMatch = rawInput.match(/^\s*From:\s*(.+)$/im);
   if (fromMatch?.[1]?.trim()) {
-    return fromMatch[1].trim().slice(0, 56);
+    return shortPhrase(fromMatch[1].trim(), 120);
   }
   const firstLine = rawInput
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .find((l) => l.length > 0 && !l.startsWith('<'));
-  if (firstLine) return firstLine.slice(0, 54);
+  if (firstLine) return shortPhrase(firstLine, 120);
   return 'Incoming message';
 }
 
