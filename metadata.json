@@ -1,0 +1,6 @@
+{
+  "name": "SignalGuard",
+  "description": "Two-layer cybersecurity scanner that detects phishing, credential harvesting, and indirect prompt injection in emails, raw headers, and HTML snippets before users or AI assistants trust them.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
